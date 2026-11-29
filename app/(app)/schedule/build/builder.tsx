@@ -152,7 +152,7 @@ export function ScheduleBuilder({
         <aside className="space-y-5" aria-label="What if">
           <Toggles
             title="Pilots"
-            items={result.pilots.map((p) => ({
+            items={[...result.pilots].sort((a, b) => a.pilot.full_name.localeCompare(b.pilot.full_name)).map((p) => ({
               id: p.pilot.id,
               name: p.pilot.full_name,
               sub:
@@ -175,7 +175,7 @@ export function ScheduleBuilder({
           />
           <Toggles
             title="Aircraft"
-            items={result.aircraft.map((a) => ({
+            items={[...result.aircraft].sort((a, b) => a.aircraft.tail_number.localeCompare(b.aircraft.tail_number)).map((a) => ({
               id: a.aircraft.id,
               name: a.aircraft.tail_number,
               sub:
@@ -204,7 +204,7 @@ export function ScheduleBuilder({
               className="mt-0.5"
             />
             <span>
-              Keep today&apos;s assignments where they work
+              Keep the current assignments where they work
               <span className="block text-xs text-muted-foreground">
                 Off: start fresh and even out the pilots&apos; days.
               </span>
@@ -323,7 +323,7 @@ function Timeline({ result, zone, date }: { result: BuildScheduleResponse; zone:
         <div className="grid grid-cols-[7.5rem_minmax(0,1fr)]">
           <div />
           <div className="relative h-5">
-            {ticks.map((h) => (
+            {ticks.slice(0, -1).map((h) => (
               <span
                 key={h}
                 className="absolute -translate-x-1/2 text-[0.68rem] text-muted-foreground"
@@ -334,7 +334,7 @@ function Timeline({ result, zone, date }: { result: BuildScheduleResponse; zone:
             ))}
           </div>
         </div>
-        {result.aircraft.map((row) => {
+        {[...result.aircraft].sort((a, b) => a.aircraft.tail_number.localeCompare(b.aircraft.tail_number)).map((row) => {
           const flights = result.flights.filter((f) => f.proposed_aircraft?.id === row.aircraft.id);
           return (
             <div key={row.aircraft.id} className="grid grid-cols-[7.5rem_minmax(0,1fr)] border-t border-border">
@@ -484,7 +484,7 @@ function FlightTable({
                       aria-pressed={medical.has(r.flight_id)}
                       disabled={disabled}
                       onClick={() => onMedical(r.flight_id)}
-                      className="block text-xs text-primary underline-offset-2 hover:underline disabled:opacity-60"
+                      className="block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
                     >
                       {medical.has(r.flight_id) ? "Not medical" : "Mark medical"}
                     </button>
