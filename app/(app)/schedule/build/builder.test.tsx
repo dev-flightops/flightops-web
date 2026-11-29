@@ -1,0 +1,185 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const { buildScheduleAction, applyScheduleAction } = vi.hoisted(() => ({
+  buildScheduleAction: vi.fn(),
+  applyScheduleAction: vi.fn(),
+}));
+
+vi.mock("./actions", () => ({ buildScheduleAction, applyScheduleAction }));
+
+import type { BuildScheduleResponse } from "@/lib/api/schedule-builder";
+
+import { ScheduleBuilder } from "./builder";
+
+const ANN = { id: "u-ann", full_name: "Ann Pilot", email: "ann@t.local" };
+const BO = { id: "u-bo", full_name: "Bo Pilot", email: "bo@t.local" };
+const N1 = { id: "ac-1", tail_number: "N100PA", airframe_type: "c207" };
+const N2 = { id: "ac-2", tail_number: "N200PA", airframe_type: "c207" };
+
+function day(over: Partial<BuildScheduleResponse> = {}): BuildScheduleResponse {
+  return {
+    date: "2026-12-01",
+    status: "optimal",
+    solve_ms: 12,
+    planned: 3,
+    covered: 2,
+    priority_flights: 1,
+    priority_covered: 1,
+    medical_covered: true,
+    flights: [
+      {
+        flight_id: "f-mail",
+        flight_number: "PGR701",
+        route: "PABE → PAKN → PABE",
+        departs_at: "2026-12-01T17:00:00Z",
+        arrives_at: "2026-12-01T19:00:00Z",
+        block_minutes: 120,
+        kind: "mail",
+        current_pic: BO,
+        proposed_pic: ANN,
+        current_aircraft: N1,
+        proposed_aircraft: N1,
+        outcome: "changed",
+        reason: null,
+      },
+      {
+        flight_id: "f-pax",
+        flight_number: "PGR702",
+        route: "PABE → PFKW",
+        departs_at: "2026-12-01T18:00:00Z",
+        arrives_at: "2026-12-01T19:00:00Z",
+        block_minutes: 60,
+        kind: "passengers",
+        current_pic: null,
+        proposed_pic: BO,
+        current_aircraft: N2,
+        proposed_aircraft: N2,
+        outcome: "assigned",
+        reason: null,
+      },
+      {
+        flight_id: "f-freight",
+        flight_number: "PGR703",
+        route: "PABE → PAKI",
+        departs_at: "2026-12-01T18:30:00Z",
+        arrives_at: "2026-12-01T19:30:00Z",
+        block_minutes: 60,
+        kind: "freight",
+        current_pic: null,
+        proposed_pic: null,
+        current_aircraft: N2,
+        proposed_aircraft: null,
+        outcome: "uncovered",
+        reason: "The pilots and aircraft who could take it are on higher-priority flights.",
+      },
+    ],
+    pilots: [
+      { pilot: ANN, available: true, start_at: "PABE", minutes: 120, flights: 1, minutes_left: 480, note: null },
+      { pilot: BO, available: true, start_at: null, minutes: 60, flights: 1, minutes_left: 480, note: null },
+    ],
+    aircraft: [
+      { aircraft: N1, available: true, start_at: "PABE", flights: 1, note: null },
+      { aircraft: N2, available: true, start_at: "PADU", flights: 1, note: "Grounded: oil leak" },
+    ],
+    ...over,
+  };
+}
+
+function renderBuilder(result = day()) {
+  return render(<ScheduleBuilder date="2026-12-01" zone="America/Anchorage" initial={result} />);
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  buildScheduleAction.mockResolvedValue({ ok: true, result: day() });
+  applyScheduleAction.mockResolvedValue({ ok: true, applied: { flights_changed: 2, pilots_changed: 2, aircraft_changed: 0 } });
+});
+
+describe("ScheduleBuilder", () => {
+  it("shows the day's numbers, the proposal and why a flight is uncovered", () => {
+    renderBuilder();
+    expect(screen.getByText("2 / 3")).toBeTruthy();
+    expect(screen.getByText("flights covered")).toBeTruthy();
+    expect(screen.getByText("12 ms")).toBeTruthy();
+    const table = screen.getByRole("region", { name: "Flights" });
+    expect(within(table).getByText("was Bo Pilot")).toBeTruthy();
+    expect(within(table).getByText(/on higher-priority flights/)).toBeTruthy();
+    // The aircraft's own note, from the builder; where the pilots start.
+    expect(screen.getAllByText("Grounded: oil leak").length).toBeGreaterThan(0);
+    expect(screen.getByText("PABE · 1 flight · 2.0 h of 8.0 h")).toBeTruthy();
+    expect(screen.getByText("PABE · C207")).toBeTruthy();
+  });
+
+  it("builds again without a pilot who's out", async () => {
+    renderBuilder();
+    const pilots = screen.getByRole("region", { name: "Pilots" });
+    fireEvent.click(within(pilots).getByRole("button", { name: /Ann Pilot/ }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(1));
+    expect(buildScheduleAction).toHaveBeenCalledWith({
+      date: "2026-12-01",
+      unavailablePilotIds: ["u-ann"],
+      unavailableAircraftIds: [],
+      medicalFlightIds: [],
+      keepCurrent: true,
+    });
+    expect(within(pilots).getByRole("button", { name: /Ann Pilot/ }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("builds again with an aircraft down or a flight marked medical", async () => {
+    renderBuilder();
+    fireEvent.click(within(screen.getByRole("region", { name: "Aircraft" })).getByRole("button", { name: /N200PA/ }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(1));
+    expect(buildScheduleAction.mock.calls[0][0].unavailableAircraftIds).toEqual(["ac-2"]);
+
+    const table = screen.getByRole("region", { name: "Flights" });
+    fireEvent.click(within(table).getAllByRole("button", { name: "Mark medical" })[2]);
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(2));
+    expect(buildScheduleAction.mock.calls[1][0]).toMatchObject({
+      unavailableAircraftIds: ["ac-2"],
+      medicalFlightIds: ["f-freight"],
+    });
+  });
+
+  it("applies the ticked changes, and only those", async () => {
+    renderBuilder();
+    const apply = screen.getByRole("button", { name: "Apply 2 flights" });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Apply PGR702" }));
+    expect(screen.getByRole("button", { name: "Apply 1 flight" })).toBe(apply);
+    fireEvent.click(apply);
+    await waitFor(() => expect(applyScheduleAction).toHaveBeenCalledTimes(1));
+    expect(applyScheduleAction).toHaveBeenCalledWith([{ flight_id: "f-mail", pic_user_id: "u-ann", aircraft_id: "ac-1" }]);
+    expect(await screen.findByText(/Applied to 2 flights/)).toBeTruthy();
+    // And builds again, so the page shows what's in place.
+    expect(buildScheduleAction).toHaveBeenCalledTimes(1);
+  });
+
+  it("says why an apply was refused", async () => {
+    applyScheduleAction.mockResolvedValue({ ok: false, error: "Bo Pilot is on PGR800 at that time now. Build again." });
+    renderBuilder();
+    fireEvent.click(screen.getByRole("button", { name: "Apply 2 flights" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Bo Pilot is on PGR800");
+  });
+
+  it("won't apply a proposal built before a change that failed to build", async () => {
+    buildScheduleAction.mockResolvedValue({ ok: false, error: "The build didn't go through (HTTP 500)." });
+    renderBuilder();
+    fireEvent.click(within(screen.getByRole("region", { name: "Pilots" })).getByRole("button", { name: /Ann Pilot/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("HTTP 500");
+    const button = screen.getByRole("button", { name: "Build again to apply" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(applyScheduleAction).not.toHaveBeenCalled();
+
+    buildScheduleAction.mockResolvedValue({ ok: true, result: day() });
+    fireEvent.click(screen.getByRole("button", { name: "Build again" }));
+    expect(await screen.findByRole("button", { name: "Apply 2 flights" })).toBeTruthy();
+  });
+
+  it("has nothing to apply when the proposal changes nothing", () => {
+    const quiet = day();
+    quiet.flights = quiet.flights.map((f) => ({ ...f, outcome: f.outcome === "uncovered" ? f.outcome : "kept" }));
+    renderBuilder(quiet);
+    expect((screen.getByRole("button", { name: "Nothing to apply" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});

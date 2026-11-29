@@ -1,0 +1,533 @@
+"use client";
+
+import Link from "next/link";
+import { useState, useTransition } from "react";
+
+import { buttonOutline, buttonSolid, linkCaps } from "@/components/ff/controls";
+import { SpinnerGlyph } from "@/components/ff/glyphs";
+import type { BuildFlightRow, BuildScheduleResponse } from "@/lib/api/schedule-builder";
+import { localClock } from "@/lib/format/local-time";
+import {
+  applyItems,
+  changedFlightIds,
+  hours,
+  hourSpan,
+  KIND_EDGE,
+  KIND_LABEL,
+  lanes,
+  OUTCOME_LABEL,
+  place,
+} from "@/lib/schedule/builder";
+
+import { applyScheduleAction, buildScheduleAction } from "./actions";
+
+const ROW_PX = 52;
+
+function toggled(set: ReadonlySet<string>, id: string): Set<string> {
+  const next = new Set(set);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}
+
+/**
+ * The proposal for a day, and what-if: take a pilot or an aircraft out, or
+ * mark a flight medical, and the day is built again. Applying puts the
+ * ticked flights' PICs and aircraft in place, all or none.
+ */
+export function ScheduleBuilder({
+  date,
+  zone,
+  initial,
+}: {
+  date: string;
+  /** The company's zone: the timeline's hours. */
+  zone: string;
+  initial: BuildScheduleResponse;
+}) {
+  const [result, setResult] = useState(initial);
+  const [outPilots, setOutPilots] = useState<Set<string>>(new Set());
+  const [outAircraft, setOutAircraft] = useState<Set<string>>(new Set());
+  const [medical, setMedical] = useState<Set<string>>(new Set());
+  const [keepCurrent, setKeepCurrent] = useState(true);
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set(changedFlightIds(initial)));
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  // The proposal on screen was built for options since changed (a build
+  // failed, or one is under way): it can't be applied (Codex, #517).
+  const [stale, setStale] = useState(false);
+  const [pending, startTransition] = useTransition();
+
+  function rebuild(next: { pilots?: Set<string>; aircraft?: Set<string>; medical?: Set<string>; keep?: boolean } = {}) {
+    const options = {
+      date,
+      unavailablePilotIds: [...(next.pilots ?? outPilots)],
+      unavailableAircraftIds: [...(next.aircraft ?? outAircraft)],
+      medicalFlightIds: [...(next.medical ?? medical)],
+      keepCurrent: next.keep ?? keepCurrent,
+    };
+    setError(null);
+    setDone(null);
+    setStale(true);
+    startTransition(async () => {
+      const state = await buildScheduleAction(options);
+      if (!state.ok) {
+        setError(state.error);
+        return;
+      }
+      setResult(state.result);
+      setTicked(new Set(changedFlightIds(state.result)));
+      setStale(false);
+    });
+  }
+
+  function apply() {
+    const items = applyItems(result.flights, ticked);
+    if (stale || items.length === 0) return;
+    setError(null);
+    setDone(null);
+    startTransition(async () => {
+      const state = await applyScheduleAction(items);
+      if (!state.ok) {
+        setError(state.error);
+        return;
+      }
+      // What's on screen is now in place: built again below before any more.
+      setStale(true);
+      const { flights_changed: flights, aircraft_changed: tails } = state.applied;
+      setDone(
+        `Applied to ${flights} flight${flights === 1 ? "" : "s"}` +
+          (tails ? `, ${tails} on another aircraft` : "") +
+          ". Release still checks each one.",
+      );
+      const again = await buildScheduleAction({
+        date,
+        unavailablePilotIds: [...outPilots],
+        unavailableAircraftIds: [...outAircraft],
+        medicalFlightIds: [...medical],
+        keepCurrent,
+      });
+      if (again.ok) {
+        setResult(again.result);
+        setTicked(new Set(changedFlightIds(again.result)));
+        setStale(false);
+      }
+    });
+  }
+
+  const toApply = applyItems(result.flights, ticked);
+  const hasMedical = result.flights.some((f) => f.kind === "medical" && f.outcome !== "fixed");
+
+  return (
+    <div className="mt-6 space-y-6">
+      <section aria-label="Summary" className="flex flex-wrap gap-3">
+        <Stat label="flights covered" value={`${result.covered} / ${result.planned}`} warn={result.covered < result.planned} />
+        <Stat
+          label="mail and medical covered"
+          value={`${result.priority_covered} / ${result.priority_flights}`}
+          warn={result.priority_covered < result.priority_flights}
+        />
+        {hasMedical ? (
+          <Stat label="medical flight covered" value={result.medical_covered ? "Yes" : "No"} warn={!result.medical_covered} />
+        ) : null}
+        <Stat
+          label={result.status === "optimal" ? "to solve" : "to solve (best found in the time)"}
+          value={result.solve_ms < 1 ? "<1 ms" : `${result.solve_ms} ms`}
+        />
+        {pending ? (
+          <p className="flex items-center gap-2 self-center text-sm text-muted-foreground" role="status">
+            <SpinnerGlyph className="h-4 w-4 animate-spin" aria-hidden="true" />
+            Building…
+          </p>
+        ) : null}
+      </section>
+
+      {error ? (
+        <p role="alert" className="border border-status-red/30 bg-status-red/10 px-4 py-2.5 text-sm text-status-red">
+          {error}
+        </p>
+      ) : null}
+      {done ? (
+        <p role="status" className="border border-status-green/30 bg-status-green/10 px-4 py-2.5 text-sm text-status-green">
+          {done}{" "}
+          <Link href={`/schedule?date=${date}`} className={linkCaps}>
+            See the schedule
+          </Link>
+        </p>
+      ) : null}
+
+      <div className="grid gap-6 lg:grid-cols-[16rem_minmax(0,1fr)]">
+        <aside className="space-y-5" aria-label="What if">
+          <Toggles
+            title="Pilots"
+            items={[...result.pilots].sort((a, b) => a.pilot.full_name.localeCompare(b.pilot.full_name)).map((p) => ({
+              id: p.pilot.id,
+              name: p.pilot.full_name,
+              sub:
+                p.note ??
+                (p.available
+                  ? (p.start_at ? `${p.start_at} · ` : "") +
+                    `${p.flights} flight${p.flights === 1 ? "" : "s"} · ${hours(p.minutes)}` +
+                    (p.minutes_left !== null ? ` of ${hours(p.minutes_left)}` : "")
+                  : null),
+              out: outPilots.has(p.pilot.id),
+            }))}
+            outLabel="Out"
+            inLabel="Available"
+            disabled={pending}
+            onToggle={(id) => {
+              const next = toggled(outPilots, id);
+              setOutPilots(next);
+              rebuild({ pilots: next });
+            }}
+          />
+          <Toggles
+            title="Aircraft"
+            items={[...result.aircraft].sort((a, b) => a.aircraft.tail_number.localeCompare(b.aircraft.tail_number)).map((a) => ({
+              id: a.aircraft.id,
+              name: a.aircraft.tail_number,
+              sub:
+                a.note ??
+                ([a.start_at, a.aircraft.airframe_type?.toUpperCase()].filter(Boolean).join(" · ") || null),
+              out: outAircraft.has(a.aircraft.id),
+            }))}
+            outLabel="Down"
+            inLabel="In service"
+            disabled={pending}
+            onToggle={(id) => {
+              const next = toggled(outAircraft, id);
+              setOutAircraft(next);
+              rebuild({ aircraft: next });
+            }}
+          />
+          <label className="flex items-start gap-2 text-sm text-foreground">
+            <input
+              type="checkbox"
+              checked={keepCurrent}
+              disabled={pending}
+              onChange={(e) => {
+                setKeepCurrent(e.target.checked);
+                rebuild({ keep: e.target.checked });
+              }}
+              className="mt-0.5"
+            />
+            <span>
+              Keep the current assignments where they work
+              <span className="block text-xs text-muted-foreground">
+                Off: start fresh and even out the pilots&apos; days.
+              </span>
+            </span>
+          </label>
+        </aside>
+
+        <div className="min-w-0 space-y-6">
+          <Timeline result={result} zone={zone} date={date} />
+          <FlightTable
+            rows={result.flights}
+            zone={zone}
+            ticked={ticked}
+            medical={medical}
+            disabled={pending}
+            onTick={(id) => setTicked(toggled(ticked, id))}
+            onMedical={(id) => {
+              const next = toggled(medical, id);
+              setMedical(next);
+              rebuild({ medical: next });
+            }}
+          />
+          <div className="flex flex-wrap items-center gap-3 border-t border-border pt-4">
+            <button type="button" className={buttonSolid} disabled={pending || stale || toApply.length === 0} onClick={apply}>
+              {stale && !pending
+                ? "Build again to apply"
+                : toApply.length === 0
+                  ? "Nothing to apply"
+                  : `Apply ${toApply.length} flight${toApply.length === 1 ? "" : "s"}`}
+            </button>
+            <button type="button" className={buttonOutline} disabled={pending} onClick={() => rebuild()}>
+              Build again
+            </button>
+            <p className="text-xs text-muted-foreground">
+              Applying puts each ticked flight&apos;s PIC and aircraft in place, all or none. Release still checks every flight.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value, warn = false }: { label: string; value: string; warn?: boolean }) {
+  return (
+    <div className="min-w-[9rem] border border-border bg-card px-4 py-2.5">
+      <div className={`text-xl font-semibold ${warn ? "text-status-gold" : "text-foreground"}`}>{value}</div>
+      <div className="text-xs text-muted-foreground">{label}</div>
+    </div>
+  );
+}
+
+function Toggles({
+  title,
+  items,
+  outLabel,
+  inLabel,
+  disabled,
+  onToggle,
+}: {
+  title: string;
+  items: { id: string; name: string; sub: string | null; out: boolean }[];
+  outLabel: string;
+  inLabel: string;
+  disabled: boolean;
+  onToggle: (id: string) => void;
+}) {
+  return (
+    <section aria-label={title}>
+      <h2 className="eyebrow mb-2">{title}</h2>
+      {items.length === 0 ? <p className="text-sm text-muted-foreground">None.</p> : null}
+      <ul className="space-y-1.5">
+        {items.map((item) => (
+          <li key={item.id}>
+            <button
+              type="button"
+              aria-pressed={item.out}
+              disabled={disabled}
+              onClick={() => onToggle(item.id)}
+              className="flex w-full items-center justify-between gap-2 border border-border bg-card px-3 py-2 text-left hover:border-primary/40 disabled:opacity-60"
+            >
+              <span className="min-w-0">
+                <span className={`block truncate text-sm ${item.out ? "text-muted-foreground line-through" : "text-foreground"}`}>
+                  {item.name}
+                </span>
+                {item.sub ? <span className="block truncate text-xs text-muted-foreground">{item.sub}</span> : null}
+              </span>
+              <span className={`shrink-0 text-[0.68rem] font-semibold ${item.out ? "text-status-red" : "text-status-green"}`}>
+                {item.out ? outLabel : inLabel}
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function Timeline({ result, zone, date }: { result: BuildScheduleResponse; zone: string; date: string }) {
+  const span = hourSpan(result.flights, zone, date);
+  const ticks = Array.from({ length: span[1] - span[0] + 1 }, (_, i) => span[0] + i);
+  const uncovered = lanes(
+    result.flights.filter((f) => f.outcome === "uncovered"),
+    zone,
+    date,
+  );
+  const laneCount = Math.max(1, ...uncovered.map((u) => u.lane + 1));
+  const grid = ticks.map((h) => (
+    <div
+      key={h}
+      aria-hidden="true"
+      className="absolute inset-y-0 w-px bg-border"
+      style={{ left: `${((h - span[0]) / (span[1] - span[0])) * 100}%` }}
+    />
+  ));
+
+  return (
+    <section aria-label="The day by aircraft" className="overflow-x-auto border border-border bg-card">
+      <div className="min-w-[48rem] py-2">
+        <div className="grid grid-cols-[7.5rem_minmax(0,1fr)]">
+          <div />
+          <div className="relative h-5">
+            {ticks.slice(0, -1).map((h) => (
+              <span
+                key={h}
+                className="absolute -translate-x-1/2 text-[0.68rem] text-muted-foreground"
+                style={{ left: `${((h - span[0]) / (span[1] - span[0])) * 100}%` }}
+              >
+                {String(h % 24).padStart(2, "0")}:00
+              </span>
+            ))}
+          </div>
+        </div>
+        {[...result.aircraft].sort((a, b) => a.aircraft.tail_number.localeCompare(b.aircraft.tail_number)).map((row) => {
+          const flights = result.flights.filter((f) => f.proposed_aircraft?.id === row.aircraft.id);
+          return (
+            <div key={row.aircraft.id} className="grid grid-cols-[7.5rem_minmax(0,1fr)] border-t border-border">
+              <div className="px-3 py-2">
+                <div className={`text-sm font-semibold ${row.available ? "text-foreground" : "text-muted-foreground line-through"}`}>
+                  {row.aircraft.tail_number}
+                </div>
+                <div className="truncate text-[0.68rem] text-muted-foreground">
+                  {row.note ?? row.aircraft.airframe_type?.toUpperCase() ?? ""}
+                </div>
+              </div>
+              <div className="relative" style={{ height: ROW_PX }}>
+                {grid}
+                {flights.map((f) => (
+                  <Bar key={f.flight_id} flight={f} zone={zone} date={date} span={span} top={6} />
+                ))}
+              </div>
+            </div>
+          );
+        })}
+        <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] border-t border-border">
+          <div className="px-3 py-2">
+            <div className="text-sm font-semibold text-status-gold">Uncovered</div>
+            <div className="text-[0.68rem] text-muted-foreground">
+              {uncovered.length} flight{uncovered.length === 1 ? "" : "s"}
+            </div>
+          </div>
+          <div className="relative" style={{ height: laneCount * ROW_PX }}>
+            {grid}
+            {uncovered.map(({ flight, lane }) => (
+              <Bar key={flight.flight_id} flight={flight} zone={zone} date={date} span={span} top={6 + lane * ROW_PX} />
+            ))}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function Bar({
+  flight,
+  zone,
+  date,
+  span,
+  top,
+}: {
+  flight: BuildFlightRow;
+  zone: string;
+  date: string;
+  span: [number, number];
+  top: number;
+}) {
+  const { left, width } = place(flight, zone, date, span);
+  const uncovered = flight.outcome === "uncovered";
+  const who = uncovered ? `${KIND_LABEL[flight.kind]} · uncovered` : (flight.proposed_pic?.full_name ?? "No PIC");
+  const route = flight.route.replace(/ → /g, "–");
+  const title = [
+    `${flight.flight_number} ${flight.route}`,
+    `${localClock(flight.departs_at, zone)} to ${localClock(flight.arrives_at, zone)} · ${KIND_LABEL[flight.kind]}`,
+    uncovered ? flight.reason : `${flight.proposed_pic?.full_name ?? ""} on ${flight.proposed_aircraft?.tail_number ?? ""}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <div
+      title={title}
+      className={`absolute overflow-hidden whitespace-nowrap border-l-4 px-1.5 py-0.5 text-[0.68rem] leading-tight text-foreground ${
+        uncovered ? "border border-dashed border-status-gold bg-card" : KIND_EDGE[flight.kind]
+      }`}
+      style={{ left: `${left}%`, width: `${width}%`, top, height: ROW_PX - 12 }}
+    >
+      <span className="block truncate font-semibold">
+        {who}
+        {flight.outcome === "changed" || flight.outcome === "assigned" ? (
+          <span className="font-normal text-muted-foreground"> · {OUTCOME_LABEL[flight.outcome].toLowerCase()}</span>
+        ) : null}
+      </span>
+      <span className="block truncate">
+        {flight.flight_number} {route}
+      </span>
+    </div>
+  );
+}
+
+function FlightTable({
+  rows,
+  zone,
+  ticked,
+  medical,
+  disabled,
+  onTick,
+  onMedical,
+}: {
+  rows: BuildFlightRow[];
+  zone: string;
+  ticked: ReadonlySet<string>;
+  medical: ReadonlySet<string>;
+  disabled: boolean;
+  onTick: (id: string) => void;
+  onMedical: (id: string) => void;
+}) {
+  return (
+    <section aria-label="Flights" className="overflow-x-auto border border-border bg-card">
+      <table className="w-full min-w-[56rem] text-sm">
+        <thead>
+          <tr className="border-b border-border text-left text-xs text-muted-foreground">
+            <th className="px-3 py-2 font-medium">Apply</th>
+            <th className="px-3 py-2 font-medium">Departs</th>
+            <th className="px-3 py-2 font-medium">Flight</th>
+            <th className="px-3 py-2 font-medium">Carries</th>
+            <th className="px-3 py-2 font-medium">PIC</th>
+            <th className="px-3 py-2 font-medium">Aircraft</th>
+            <th className="px-3 py-2 font-medium">Result</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-border">
+          {rows.map((r) => {
+            const changes = r.outcome === "assigned" || r.outcome === "changed";
+            const pic = r.proposed_pic?.full_name ?? "—";
+            const was = r.current_pic && r.current_pic.id !== r.proposed_pic?.id ? r.current_pic.full_name : null;
+            const tail = r.proposed_aircraft?.tail_number ?? "—";
+            const wasTail =
+              r.current_aircraft && r.current_aircraft.id !== r.proposed_aircraft?.id ? r.current_aircraft.tail_number : null;
+            return (
+              <tr key={r.flight_id} className="align-top">
+                <td className="px-3 py-2">
+                  {changes ? (
+                    <input
+                      type="checkbox"
+                      aria-label={`Apply ${r.flight_number}`}
+                      checked={ticked.has(r.flight_id)}
+                      disabled={disabled}
+                      onChange={() => onTick(r.flight_id)}
+                    />
+                  ) : null}
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 text-foreground">{localClock(r.departs_at, zone)}</td>
+                <td className="px-3 py-2">
+                  <span className="font-semibold text-foreground">{r.flight_number}</span>
+                  <span className="block text-xs text-muted-foreground">{r.route}</span>
+                </td>
+                <td className="px-3 py-2">
+                  <span className="text-foreground">{KIND_LABEL[r.kind]}</span>
+                  {r.outcome !== "fixed" ? (
+                    <button
+                      type="button"
+                      aria-pressed={medical.has(r.flight_id)}
+                      disabled={disabled}
+                      onClick={() => onMedical(r.flight_id)}
+                      className="block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
+                    >
+                      {medical.has(r.flight_id) ? "Not medical" : "Mark medical"}
+                    </button>
+                  ) : null}
+                </td>
+                <td className="px-3 py-2">
+                  <span className="text-foreground">{pic}</span>
+                  {was ? <span className="block text-xs text-muted-foreground">was {was}</span> : null}
+                </td>
+                <td className="px-3 py-2">
+                  <span className="text-foreground">{tail}</span>
+                  {wasTail ? <span className="block text-xs text-muted-foreground">was {wasTail}</span> : null}
+                </td>
+                <td className="px-3 py-2">
+                  <span className={r.outcome === "uncovered" ? "font-semibold text-status-gold" : "text-foreground"}>
+                    {OUTCOME_LABEL[r.outcome]}
+                  </span>
+                  {r.reason ? <span className="block max-w-md text-xs text-muted-foreground">{r.reason}</span> : null}
+                </td>
+              </tr>
+            );
+          })}
+          {rows.length === 0 ? (
+            <tr>
+              <td colSpan={7} className="px-3 py-6 text-center text-sm text-muted-foreground">
+                No flights on this day.
+              </td>
+            </tr>
+          ) : null}
+        </tbody>
+      </table>
+    </section>
+  );
+}
