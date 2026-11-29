@@ -156,6 +156,13 @@ export default async function SchedulePage({
             <Link href="/schedule/master" className={buttonOutline}>
               Master Schedule
             </Link>
+            {/* A proposed PIC and aircraft for each of the day's flights:
+                dispatch reviews and applies it. */}
+            {canEdit ? (
+              <Link href={`/schedule/build?date=${date}`} className={buttonOutline}>
+                Build schedule
+              </Link>
+            ) : null}
             <Link href="/flight-following/new" className={buttonSolid}>
               + New Flight
             </Link>
