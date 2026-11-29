@@ -161,6 +161,21 @@ describe("ScheduleBuilder", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Bo Pilot is on PGR800");
   });
 
+  it("won't apply a proposal built before a change that failed to build", async () => {
+    buildScheduleAction.mockResolvedValue({ ok: false, error: "The build didn't go through (HTTP 500)." });
+    renderBuilder();
+    fireEvent.click(within(screen.getByRole("region", { name: "Pilots" })).getByRole("button", { name: /Ann Pilot/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain("HTTP 500");
+    const button = screen.getByRole("button", { name: "Build again to apply" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(applyScheduleAction).not.toHaveBeenCalled();
+
+    buildScheduleAction.mockResolvedValue({ ok: true, result: day() });
+    fireEvent.click(screen.getByRole("button", { name: "Build again" }));
+    expect(await screen.findByRole("button", { name: "Apply 2 flights" })).toBeTruthy();
+  });
+
   it("has nothing to apply when the proposal changes nothing", () => {
     const quiet = day();
     quiet.flights = quiet.flights.map((f) => ({ ...f, outcome: f.outcome === "uncovered" ? f.outcome : "kept" }));

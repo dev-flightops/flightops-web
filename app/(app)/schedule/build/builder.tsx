@@ -53,6 +53,9 @@ export function ScheduleBuilder({
   const [ticked, setTicked] = useState<Set<string>>(() => new Set(changedFlightIds(initial)));
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  // The proposal on screen was built for options since changed (a build
+  // failed, or one is under way): it can't be applied (Codex, #517).
+  const [stale, setStale] = useState(false);
   const [pending, startTransition] = useTransition();
 
   function rebuild(next: { pilots?: Set<string>; aircraft?: Set<string>; medical?: Set<string>; keep?: boolean } = {}) {
@@ -65,6 +68,7 @@ export function ScheduleBuilder({
     };
     setError(null);
     setDone(null);
+    setStale(true);
     startTransition(async () => {
       const state = await buildScheduleAction(options);
       if (!state.ok) {
@@ -73,12 +77,13 @@ export function ScheduleBuilder({
       }
       setResult(state.result);
       setTicked(new Set(changedFlightIds(state.result)));
+      setStale(false);
     });
   }
 
   function apply() {
     const items = applyItems(result.flights, ticked);
-    if (items.length === 0) return;
+    if (stale || items.length === 0) return;
     setError(null);
     setDone(null);
     startTransition(async () => {
@@ -87,6 +92,8 @@ export function ScheduleBuilder({
         setError(state.error);
         return;
       }
+      // What's on screen is now in place: built again below before any more.
+      setStale(true);
       const { flights_changed: flights, aircraft_changed: tails } = state.applied;
       setDone(
         `Applied to ${flights} flight${flights === 1 ? "" : "s"}` +
@@ -103,6 +110,7 @@ export function ScheduleBuilder({
       if (again.ok) {
         setResult(again.result);
         setTicked(new Set(changedFlightIds(again.result)));
+        setStale(false);
       }
     });
   }
@@ -228,8 +236,12 @@ export function ScheduleBuilder({
             }}
           />
           <div className="flex flex-wrap items-center gap-3 border-t border-border pt-4">
-            <button type="button" className={buttonSolid} disabled={pending || toApply.length === 0} onClick={apply}>
-              {toApply.length === 0 ? "Nothing to apply" : `Apply ${toApply.length} flight${toApply.length === 1 ? "" : "s"}`}
+            <button type="button" className={buttonSolid} disabled={pending || stale || toApply.length === 0} onClick={apply}>
+              {stale && !pending
+                ? "Build again to apply"
+                : toApply.length === 0
+                  ? "Nothing to apply"
+                  : `Apply ${toApply.length} flight${toApply.length === 1 ? "" : "s"}`}
             </button>
             <button type="button" className={buttonOutline} disabled={pending} onClick={() => rebuild()}>
               Build again
