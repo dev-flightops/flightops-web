@@ -176,6 +176,42 @@ describe("ScheduleBuilder", () => {
     expect(await screen.findByRole("button", { name: "Apply 2 flights" })).toBeTruthy();
   });
 
+  it("plays the demo's quick scenarios on the day's own pilots and aircraft", async () => {
+    renderBuilder();
+    const quick = screen.getByRole("region", { name: "Quick scenarios" });
+    expect(within(quick).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "Normal day",
+      "One pilot calls in sick",
+      "N100PA down for maintenance",
+      "Bad day: 2 sick + N100PA down",
+    ]);
+    expect(within(quick).getByRole("button", { name: "Normal day" }).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(within(quick).getByRole("button", { name: "Bad day: 2 sick + N100PA down" }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(1));
+    // The busiest first: Ann flies 2 hours, Bo 1.
+    expect(buildScheduleAction.mock.calls[0][0]).toMatchObject({
+      unavailablePilotIds: ["u-ann", "u-bo"],
+      unavailableAircraftIds: ["ac-1"],
+    });
+    await waitFor(() =>
+      expect(within(quick).getByRole("button", { name: "Bad day: 2 sick + N100PA down" }).getAttribute("aria-pressed")).toBe("true"),
+    );
+
+    fireEvent.click(within(quick).getByRole("button", { name: "Normal day" }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(2));
+    expect(buildScheduleAction.mock.calls[1][0]).toMatchObject({ unavailablePilotIds: [], unavailableAircraftIds: [] });
+  });
+
+  it("shows each pilot's flying against their limit, the legend and how it works", () => {
+    renderBuilder();
+    const flying = screen.getByRole("region", { name: "Pilot flight time" });
+    expect(within(flying).getByText("2.0 h / 8.0 h")).toBeTruthy();
+    expect(within(flying).getByText("1.0 h / 8.0 h")).toBeTruthy();
+    expect(screen.getByText("Could not be covered")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "How this works" }).textContent).toContain("Google OR-Tools");
+  });
+
   it("has nothing to apply when the proposal changes nothing", () => {
     const quiet = day();
     quiet.flights = quiet.flights.map((f) => ({ ...f, outcome: f.outcome === "uncovered" ? f.outcome : "kept" }));

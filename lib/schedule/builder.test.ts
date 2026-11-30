@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { BuildFlightRow, BuildScheduleResponse } from "@/lib/api/schedule-builder";
 
-import { applyItems, changedFlightIds, hours, hourSpan, lanes, minuteOf, place } from "./builder";
+import { applyItems, changedFlightIds, hours, hourSpan, lanes, minuteOf, place, sameSet, scenarios } from "./builder";
 
 const ZONE = "America/Anchorage";
 const DAY = "2026-12-01";
@@ -78,5 +78,52 @@ describe("what applying sends", () => {
 
   it("says hours to a tenth", () => {
     expect(hours(135)).toBe("2.3 h");
+  });
+});
+
+describe("the quick scenarios", () => {
+  function day(): BuildScheduleResponse {
+    const pilot = (id: string, minutes: number, available = true) => ({
+      pilot: { id, full_name: id.toUpperCase(), email: `${id}@t.local` },
+      available,
+      start_at: "PABE",
+      minutes,
+      flights: minutes ? 1 : 0,
+      minutes_left: 480,
+      note: null,
+    });
+    const tail = (id: string, type: string, flights: number) => ({
+      aircraft: { id, tail_number: id.toUpperCase(), airframe_type: type },
+      available: true,
+      start_at: "PABE",
+      flights,
+      note: null,
+    });
+    return {
+      pilots: [pilot("ann", 180), pilot("bo", 240), pilot("cy", 180), pilot("di", 0), pilot("ed", 300, false)],
+      aircraft: [tail("n301", "c207", 4), tail("n91", "caravan", 2), tail("n92", "caravan", 3)],
+    } as unknown as BuildScheduleResponse;
+  }
+
+  it("takes out the busiest pilots and the busiest Caravan, the same each time", () => {
+    expect(scenarios(day()).map((s) => [s.key, s.label, s.pilots, s.aircraft])).toEqual([
+      ["normal", "Normal day", [], []],
+      ["sick", "One pilot calls in sick", ["bo"], []],
+      ["down", "Caravan down for maintenance", [], ["n92"]],
+      ["bad", "Bad day: 2 sick + Caravan down", ["bo", "ann"], ["n92"]],
+      ["worst", "Worst case: 3 sick + Caravan down", ["bo", "ann", "cy"], ["n92"]],
+    ]);
+  });
+
+  it("names the aircraft when the day has no Caravan flying", () => {
+    const noCaravans = day();
+    noCaravans.aircraft = noCaravans.aircraft.filter((a) => a.aircraft.airframe_type !== "caravan");
+    expect(scenarios(noCaravans).find((s) => s.key === "down")?.label).toBe("N301 down for maintenance");
+  });
+
+  it("says when a set holds exactly the scenario's ids", () => {
+    expect(sameSet(new Set(["a", "b"]), ["b", "a"])).toBe(true);
+    expect(sameSet(new Set(["a"]), ["a", "b"])).toBe(false);
+    expect(sameSet(new Set(), [])).toBe(true);
   });
 });
