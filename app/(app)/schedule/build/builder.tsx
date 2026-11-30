@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useState, useTransition } from "react";
+import { useMemo, useState, useTransition } from "react";
 
 import { buttonOutline, buttonSolid, linkCaps } from "@/components/ff/controls";
 import { SpinnerGlyph } from "@/components/ff/glyphs";
-import type { BuildFlightRow, BuildScheduleResponse } from "@/lib/api/schedule-builder";
+import type { BuildFlightRow, BuildPilotRow, BuildScheduleResponse, FlightKind } from "@/lib/api/schedule-builder";
 import { localClock } from "@/lib/format/local-time";
 import {
   applyItems,
@@ -17,6 +17,8 @@ import {
   lanes,
   OUTCOME_LABEL,
   place,
+  sameSet,
+  scenarios,
 } from "@/lib/schedule/builder";
 
 import { applyScheduleAction, buildScheduleAction } from "./actions";
@@ -46,6 +48,10 @@ export function ScheduleBuilder({
   initial: BuildScheduleResponse;
 }) {
   const [result, setResult] = useState(initial);
+  // The day as first built, with everyone in: what the quick scenarios
+  // pick their pilots and aircraft from, the same each time.
+  const [baseline] = useState(initial);
+  const presets = useMemo(() => scenarios(baseline), [baseline]);
   const [outPilots, setOutPilots] = useState<Set<string>>(new Set());
   const [outAircraft, setOutAircraft] = useState<Set<string>>(new Set());
   const [medical, setMedical] = useState<Set<string>>(new Set());
@@ -158,6 +164,34 @@ export function ScheduleBuilder({
 
       <div className="grid gap-6 lg:grid-cols-[16rem_minmax(0,1fr)]">
         <aside className="space-y-5" aria-label="What if">
+          <section aria-label="Quick scenarios">
+            <h2 className="eyebrow mb-2">Quick scenarios</h2>
+            <div className="space-y-1.5">
+              {presets.map((s) => {
+                const on = sameSet(outPilots, s.pilots) && sameSet(outAircraft, s.aircraft);
+                return (
+                  <button
+                    key={s.key}
+                    type="button"
+                    aria-pressed={on}
+                    disabled={pending}
+                    onClick={() => {
+                      const pilots = new Set(s.pilots);
+                      const aircraft = new Set(s.aircraft);
+                      setOutPilots(pilots);
+                      setOutAircraft(aircraft);
+                      rebuild({ pilots, aircraft });
+                    }}
+                    className={`block w-full border px-3 py-2 text-left text-sm text-foreground disabled:opacity-60 ${
+                      on ? "border-primary/40 bg-primary/10" : "border-border bg-card hover:border-primary/40"
+                    }`}
+                  >
+                    {s.label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
           <Toggles
             title="Pilots"
             items={[...result.pilots].sort((a, b) => a.pilot.full_name.localeCompare(b.pilot.full_name)).map((p) => ({
@@ -222,6 +256,11 @@ export function ScheduleBuilder({
 
         <div className="min-w-0 space-y-6">
           <Timeline result={result} zone={zone} date={date} />
+          <Legend />
+          <div className="grid gap-6 lg:grid-cols-2">
+            <FlightTime pilots={result.pilots} />
+            <HowItWorks />
+          </div>
           <FlightTable
             rows={result.flights}
             zone={zone}
@@ -253,6 +292,86 @@ export function ScheduleBuilder({
         </div>
       </div>
     </div>
+  );
+}
+
+const LEGEND: FlightKind[] = ["medical", "mail", "passengers", "freight"];
+
+function Legend() {
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+      {LEGEND.map((kind) => (
+        <span key={kind} className="flex items-center gap-1.5">
+          <span aria-hidden="true" className={`h-3 w-3 border-l-4 ${KIND_EDGE[kind]}`} />
+          {KIND_LABEL[kind]}
+        </span>
+      ))}
+      <span className="flex items-center gap-1.5">
+        <span aria-hidden="true" className="h-3 w-3 border border-dashed border-status-gold" />
+        Could not be covered
+      </span>
+      <span>Covered first, in that order.</span>
+    </div>
+  );
+}
+
+/** Each pilot's flying in the proposal against what 135.265 leaves them,
+ *  as the demo's flight-time bars. */
+function FlightTime({ pilots }: { pilots: BuildPilotRow[] }) {
+  const rows = [...pilots].sort((a, b) => a.pilot.full_name.localeCompare(b.pilot.full_name));
+  return (
+    <section aria-label="Pilot flight time" className="border border-border bg-card px-4 py-3">
+      <h2 className="eyebrow mb-3">Pilot flight time</h2>
+      <ul className="space-y-1.5">
+        {rows.map((p) => {
+          const limit = p.minutes_left ?? 8 * 60;
+          const share = limit > 0 ? Math.min(100, (p.minutes / limit) * 100) : 0;
+          return (
+            <li key={p.pilot.id} className="grid grid-cols-[9rem_minmax(0,1fr)_6.5rem] items-center gap-2 text-xs">
+              <span className={`truncate ${p.available ? "text-foreground" : "text-muted-foreground line-through"}`}>
+                {p.pilot.full_name}
+              </span>
+              <span className="relative h-2.5 bg-muted" aria-hidden="true">
+                {p.available ? <span className="absolute inset-y-0 left-0 bg-status-blue" style={{ width: `${share}%` }} /> : null}
+              </span>
+              <span className="text-right text-muted-foreground">
+                {!p.available ? "out" : limit === 0 ? "no hours left" : `${hours(p.minutes)} / ${hours(limit)}`}
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
+function HowItWorks() {
+  return (
+    <section aria-label="How this works" className="border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+      <h2 className="eyebrow mb-3">How this works</h2>
+      <p>
+        Each proposal is worked out by <span className="text-foreground">Google OR-Tools</span>{" "}
+        from the day&apos;s own records, again each time you change something. It keeps to:
+      </p>
+      <ul className="mt-2 list-disc space-y-1 pl-4">
+        <li>One PIC and one aircraft of the flight&apos;s type for each flight</li>
+        <li>
+          Only pilots release would take on that flight: currency for its passengers, night and IFR, their standing on
+          the type, any override on record, and 10 hours&apos; rest
+        </li>
+        <li>Each pilot and aircraft leaving from where they are, with 30 minutes between flights</li>
+        <li>The company&apos;s longest duty day, and the flight time 14 CFR 135.265 leaves each pilot</li>
+        <li>Released and flown flights keep their crew and aircraft</li>
+      </ul>
+      <p className="mt-2">
+        When there aren&apos;t enough pilots or aircraft, it covers{" "}
+        <span className="text-foreground">medical, then mail, passengers and freight</span>, keeps the current
+        assignments where it can, then evens out the pilots&apos; days.
+      </p>
+      <p className="mt-2">
+        It proposes; dispatch decides. Nothing changes until you apply it, and release still checks every flight.
+      </p>
+    </section>
   );
 }
 

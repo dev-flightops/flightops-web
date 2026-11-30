@@ -107,3 +107,42 @@ export function applyItems(rows: readonly BuildFlightRow[], ticked: ReadonlySet<
 export function hours(minutes: number): string {
   return `${(minutes / 60).toFixed(1)} h`;
 }
+
+export interface Scenario {
+  key: string;
+  label: string;
+  /** Pilots out sick, aircraft down: replaces what's out now. */
+  pilots: string[];
+  aircraft: string[];
+}
+
+/** The demo's quick scenarios on this day's own pilots and aircraft: the
+ *  busiest pilots out, the busiest Caravan down. Picked from the day's
+ *  first proposal, so a scenario takes out the same ones each time. */
+export function scenarios(baseline: BuildScheduleResponse): Scenario[] {
+  const busy = baseline.pilots
+    .filter((p) => p.available && p.minutes > 0)
+    .sort((a, b) => b.minutes - a.minutes || a.pilot.full_name.localeCompare(b.pilot.full_name))
+    .map((p) => p.pilot.id);
+  const flying = baseline.aircraft
+    .filter((a) => a.available && a.flights > 0)
+    .sort((a, b) => b.flights - a.flights || a.aircraft.tail_number.localeCompare(b.aircraft.tail_number));
+  const caravan = flying.find((a) => /caravan|208/i.test(a.aircraft.airframe_type ?? ""));
+  const down = caravan ?? flying[0];
+  const what = caravan ? "Caravan" : (down?.aircraft.tail_number ?? "");
+  const out: Scenario[] = [{ key: "normal", label: "Normal day", pilots: [], aircraft: [] }];
+  if (busy.length >= 1) out.push({ key: "sick", label: "One pilot calls in sick", pilots: busy.slice(0, 1), aircraft: [] });
+  if (down) out.push({ key: "down", label: `${what} down for maintenance`, pilots: [], aircraft: [down.aircraft.id] });
+  if (busy.length >= 2 && down) {
+    out.push({ key: "bad", label: `Bad day: 2 sick + ${what} down`, pilots: busy.slice(0, 2), aircraft: [down.aircraft.id] });
+  }
+  if (busy.length >= 3 && down) {
+    out.push({ key: "worst", label: `Worst case: 3 sick + ${what} down`, pilots: busy.slice(0, 3), aircraft: [down.aircraft.id] });
+  }
+  return out;
+}
+
+/** Whether the set holds exactly these ids. */
+export function sameSet(set: ReadonlySet<string>, ids: readonly string[]): boolean {
+  return set.size === ids.length && ids.every((id) => set.has(id));
+}
