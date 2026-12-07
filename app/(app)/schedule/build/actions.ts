@@ -9,6 +9,8 @@ import {
   type ApplyScheduleItem,
   type ApplyScheduleResponse,
   type BuildScheduleResponse,
+  type Deadline,
+  type DepartureWindow,
 } from "@/lib/api/schedule-builder";
 
 export interface BuildOptions {
@@ -17,6 +19,11 @@ export interface BuildOptions {
   unavailableAircraftIds: string[];
   medicalFlightIds: string[];
   keepCurrent: boolean;
+  /** Every flight may leave this many minutes either side of its time; 0 keeps them. */
+  moveMinutes: number;
+  windows: DepartureWindow[];
+  deadlines: Deadline[];
+  vfrPistonsBySunset: boolean;
 }
 
 export type BuildState = { ok: true; result: BuildScheduleResponse } | { ok: false; error: string };
@@ -55,12 +62,19 @@ function why(err: unknown, what: string): string {
       return "An aircraft in the plan hasn't the seats for its flight's passengers. Build again.";
     case "no_schedule":
       return "The builder found no schedule for this day. Try again, or with fewer pilots or aircraft out.";
+    case "departure_in_the_past":
+      return `${d.flight_number}'s new time has passed. Build again.`;
+    case "departure_on_another_day":
+      return `${d.flight_number} can only move on its own day.`;
+    case "flight_number_conflict":
+      return `Another ${d.flight_number} already leaves at that time.`;
   }
   return `The ${what} didn't go through (HTTP ${err.status}).`;
 }
 
-/** Propose the day's PICs and aircraft with these pilots and aircraft out
- *  and these flights marked medical. Writes nothing. */
+/** Propose the day's PICs and aircraft with these pilots and aircraft out,
+ *  these flights marked medical, and the times free to move as set.
+ *  Writes nothing. */
 export async function buildScheduleAction(options: BuildOptions): Promise<BuildState> {
   try {
     const result = await buildSchedule({
@@ -69,6 +83,10 @@ export async function buildScheduleAction(options: BuildOptions): Promise<BuildS
       unavailable_aircraft_ids: options.unavailableAircraftIds,
       medical_flight_ids: options.medicalFlightIds,
       keep_current: options.keepCurrent,
+      move_minutes: options.moveMinutes,
+      windows: options.windows,
+      deadlines: options.deadlines,
+      vfr_pistons_by_sunset: options.vfrPistonsBySunset,
     });
     return { ok: true, result };
   } catch (err) {
@@ -76,7 +94,7 @@ export async function buildScheduleAction(options: BuildOptions): Promise<BuildS
   }
 }
 
-/** Put the ticked flights' PICs and aircraft in place, all or none. */
+/** Put the ticked flights' PICs, aircraft and new times in place, all or none. */
 export async function applyScheduleAction(items: ApplyScheduleItem[]): Promise<ApplyState> {
   try {
     const applied = await applySchedule(items);

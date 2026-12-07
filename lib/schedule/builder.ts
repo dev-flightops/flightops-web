@@ -42,18 +42,20 @@ export function minuteOf(iso: string, zone: string, day: string): number {
   return days * 1440 + Number(local.slice(11, 13)) * 60 + Number(local.slice(14, 16));
 }
 
-/** The hours the timeline spans: 06:00 to 20:00, widened to every flight. */
+/** The hours the timeline spans: 06:00 to 20:00, widened to every flight
+ *  where the plan puts it. */
 export function hourSpan(flights: readonly BuildFlightRow[], zone: string, day: string): [number, number] {
   let start = 6;
   let end = 20;
   for (const f of flights) {
-    start = Math.min(start, Math.floor(minuteOf(f.departs_at, zone, day) / 60));
-    end = Math.max(end, Math.ceil(minuteOf(f.arrives_at, zone, day) / 60));
+    start = Math.min(start, Math.floor(minuteOf(f.proposed_departs_at, zone, day) / 60));
+    end = Math.max(end, Math.ceil(minuteOf(f.proposed_arrives_at, zone, day) / 60));
   }
   return [Math.max(0, start), Math.min(48, Math.max(end, start + 1))];
 }
 
-/** Where a flight sits on the timeline, as percentages of its width. */
+/** Where a flight sits on the timeline, at the plan's times, as
+ *  percentages of its width. */
 export function place(
   flight: BuildFlightRow,
   zone: string,
@@ -61,8 +63,8 @@ export function place(
   [start, end]: [number, number],
 ): { left: number; width: number } {
   const span = (end - start) * 60;
-  const from = minuteOf(flight.departs_at, zone, day) - start * 60;
-  const to = minuteOf(flight.arrives_at, zone, day) - start * 60;
+  const from = minuteOf(flight.proposed_departs_at, zone, day) - start * 60;
+  const to = minuteOf(flight.proposed_arrives_at, zone, day) - start * 60;
   return { left: (from / span) * 100, width: (Math.max(to - from, 1) / span) * 100 };
 }
 
@@ -74,15 +76,15 @@ export function lanes(
 ): { flight: BuildFlightRow; lane: number }[] {
   const ends: number[] = [];
   return [...flights]
-    .sort((a, b) => a.departs_at.localeCompare(b.departs_at))
+    .sort((a, b) => a.proposed_departs_at.localeCompare(b.proposed_departs_at))
     .map((flight) => {
-      const from = minuteOf(flight.departs_at, zone, day);
+      const from = minuteOf(flight.proposed_departs_at, zone, day);
       let lane = ends.findIndex((end) => end <= from);
       if (lane < 0) {
         lane = ends.length;
         ends.push(0);
       }
-      ends[lane] = minuteOf(flight.arrives_at, zone, day);
+      ends[lane] = minuteOf(flight.proposed_arrives_at, zone, day);
       return { flight, lane };
     });
 }
@@ -92,16 +94,90 @@ export function changedFlightIds(result: BuildScheduleResponse): string[] {
   return result.flights.filter((r) => r.outcome === "assigned" || r.outcome === "changed").map((r) => r.flight_id);
 }
 
-/** What applying the ticked flights sends: each one's proposed PIC and aircraft. */
+/** What applying the ticked flights sends: each one's proposed PIC and
+ *  aircraft, and its new departure when the plan moved it. */
 export function applyItems(rows: readonly BuildFlightRow[], ticked: ReadonlySet<string>): ApplyScheduleItem[] {
   return rows.flatMap((r) =>
     ticked.has(r.flight_id) &&
     (r.outcome === "assigned" || r.outcome === "changed") &&
     r.proposed_pic &&
     r.proposed_aircraft
-      ? [{ flight_id: r.flight_id, pic_user_id: r.proposed_pic.id, aircraft_id: r.proposed_aircraft.id }]
+      ? [
+          {
+            flight_id: r.flight_id,
+            pic_user_id: r.proposed_pic.id,
+            aircraft_id: r.proposed_aircraft.id,
+            ...(r.moved_minutes !== 0 ? { departs_at: r.proposed_departs_at } : {}),
+          },
+        ]
       : [],
   );
+}
+
+/** How far either side of its time every flight may move: the choices. */
+export const MOVE_CHOICES: readonly { minutes: number; label: string }[] = [
+  { minutes: 0, label: "Keep their times" },
+  { minutes: 30, label: "Up to 30 min either way" },
+  { minutes: 60, label: "Up to 1 h either way" },
+  { minutes: 120, label: "Up to 2 h either way" },
+  { minutes: 180, label: "Up to 3 h either way" },
+  { minutes: 240, label: "Up to 4 h either way" },
+];
+
+/** "1 h 50 min", "40 min", "2 h". */
+export function duration(minutes: number): string {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return [h ? `${h} h` : "", m || !h ? `${m} min` : ""].filter(Boolean).join(" ");
+}
+
+/** "1 h 50 min later", "40 min earlier". */
+export function shiftLabel(minutes: number): string {
+  return `${duration(Math.abs(minutes))} ${minutes > 0 ? "later" : "earlier"}`;
+}
+
+/** "07:30": the time of day on the company's clock. */
+export function clockOf(iso: string, zone: string): string {
+  return utcToLocalInput(iso, zone).slice(11, 16);
+}
+
+/** The stops a flight lands at, in order, once each: where a deadline may be. */
+export function stopsOf(route: string): string[] {
+  return [...new Set(route.split(" → ").slice(1))];
+}
+
+/** A flight's own departure window, "HH:MM" on the company's clock. */
+export interface WindowInput {
+  earliest: string;
+  latest: string;
+}
+
+/** A deadline at one of its stops. */
+export interface DeadlineInput {
+  stop: string;
+  by: string;
+}
+
+/** The window the editor opens with: an hour either side of its time,
+ *  within its day. */
+export function defaultWindow(row: BuildFlightRow, zone: string): WindowInput {
+  const at = Date.parse(row.departs_at);
+  const day = utcToLocalInput(row.departs_at, zone).slice(0, 10);
+  const within = (iso: string, fallback: string) =>
+    utcToLocalInput(iso, zone).slice(0, 10) === day ? clockOf(iso, zone) : fallback;
+  return {
+    earliest: within(new Date(at - 3_600_000).toISOString(), "00:00"),
+    latest: within(new Date(at + 3_600_000).toISOString(), "23:55"),
+  };
+}
+
+/** Why the editor's times can't be used; null when they can. Both window
+ *  times empty: no window of its own. */
+export function timesProblem(window: WindowInput, deadline: DeadlineInput): string | null {
+  if (Boolean(window.earliest) !== Boolean(window.latest)) return "Give both times it may leave between, or neither.";
+  if (window.earliest && window.latest < window.earliest) return "The latest it may leave is before the earliest.";
+  if (Boolean(deadline.stop) !== Boolean(deadline.by)) return "A deadline needs both the stop and the time.";
+  return null;
 }
 
 export function hours(minutes: number): string {

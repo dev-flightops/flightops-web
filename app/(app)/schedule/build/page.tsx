@@ -19,9 +19,11 @@ import { ScheduleBuilder } from "./builder";
  * released yet, from the release gate's own checks: who may fly what, each
  * pilot and aircraft on one chain of flights from where they are, the
  * turn, the duty day and the 135.265 hours; medical, mail, passengers and
- * freight first. Take pilots or aircraft out (sick, down for maintenance)
- * or mark a flight medical and the day is built again. Nothing changes
- * until dispatch applies it, and release still checks every flight.
+ * freight first. Take pilots or aircraft out (sick, down for maintenance),
+ * mark a flight medical, or let the times move (every flight some way
+ * either side, or one in its own window with a deadline at a stop; VFR
+ * pistons by daylight) and the day is built again. Nothing changes until
+ * dispatch applies it, and release still checks every flight.
  */
 export default async function BuildSchedulePage({
   searchParams,
@@ -52,7 +54,7 @@ export default async function BuildSchedulePage({
       <PageHeader
         eyebrow="Schedule"
         title="Build schedule"
-        description={`A proposed PIC and aircraft for each flight on ${day}. Nothing changes until you apply it, and release still checks every flight.`}
+        description={`A proposed PIC and aircraft for each flight on ${day}, and a new time where you let one move. Nothing changes until you apply it, and release still checks every flight.`}
         actions={
           <Link href={`/schedule?date=${date}`} className={linkCaps}>
             Back to the schedule

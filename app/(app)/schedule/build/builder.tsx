@@ -1,27 +1,35 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState, useTransition } from "react";
+import { Fragment, useMemo, useState, useTransition } from "react";
 
 import { buttonOutline, buttonSolid, linkCaps } from "@/components/ff/controls";
 import { SpinnerGlyph } from "@/components/ff/glyphs";
 import type { BuildFlightRow, BuildPilotRow, BuildScheduleResponse, FlightKind } from "@/lib/api/schedule-builder";
-import { localClock } from "@/lib/format/local-time";
+import { localClock, zoneAbbreviation } from "@/lib/format/local-time";
 import {
   applyItems,
   changedFlightIds,
+  clockOf,
+  defaultWindow,
   hours,
   hourSpan,
   KIND_EDGE,
   KIND_LABEL,
   lanes,
+  MOVE_CHOICES,
   OUTCOME_LABEL,
   place,
   sameSet,
   scenarios,
+  shiftLabel,
+  stopsOf,
+  timesProblem,
+  type DeadlineInput,
+  type WindowInput,
 } from "@/lib/schedule/builder";
 
-import { applyScheduleAction, buildScheduleAction } from "./actions";
+import { applyScheduleAction, buildScheduleAction, type BuildOptions } from "./actions";
 
 const ROW_PX = 52;
 
@@ -32,10 +40,32 @@ function toggled(set: ReadonlySet<string>, id: string): Set<string> {
   return next;
 }
 
+/** `record` with `id` set to `value`, or without it when `value` is null. */
+function withEntry<T>(record: Readonly<Record<string, T>>, id: string, value: T | null): Record<string, T> {
+  const next = { ...record };
+  if (value === null) delete next[id];
+  else next[id] = value;
+  return next;
+}
+
+/** What a rebuild changes; the rest stays as set. */
+interface Changes {
+  pilots?: Set<string>;
+  aircraft?: Set<string>;
+  medical?: Set<string>;
+  keep?: boolean;
+  move?: number;
+  sunset?: boolean;
+  windows?: Record<string, WindowInput>;
+  deadlines?: Record<string, DeadlineInput>;
+}
+
 /**
- * The proposal for a day, and what-if: take a pilot or an aircraft out, or
- * mark a flight medical, and the day is built again. Applying puts the
- * ticked flights' PICs and aircraft in place, all or none.
+ * The proposal for a day, and what-if: take a pilot or an aircraft out,
+ * mark a flight medical, or let the times move (every flight, or one in
+ * its own window, with a deadline at a stop), and the day is built again.
+ * Applying puts the ticked flights' PICs, aircraft and new times in place,
+ * all or none.
  */
 export function ScheduleBuilder({
   date,
@@ -56,6 +86,12 @@ export function ScheduleBuilder({
   const [outAircraft, setOutAircraft] = useState<Set<string>>(new Set());
   const [medical, setMedical] = useState<Set<string>>(new Set());
   const [keepCurrent, setKeepCurrent] = useState(true);
+  const [moveMinutes, setMoveMinutes] = useState(0);
+  const [bySunset, setBySunset] = useState(false);
+  const [windows, setWindows] = useState<Record<string, WindowInput>>({});
+  const [deadlines, setDeadlines] = useState<Record<string, DeadlineInput>>({});
+  // The flight whose window and deadline are open for editing.
+  const [editing, setEditing] = useState<string | null>(null);
   const [ticked, setTicked] = useState<Set<string>>(() => new Set(changedFlightIds(initial)));
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<string | null>(null);
@@ -64,14 +100,24 @@ export function ScheduleBuilder({
   const [stale, setStale] = useState(false);
   const [pending, startTransition] = useTransition();
 
-  function rebuild(next: { pilots?: Set<string>; aircraft?: Set<string>; medical?: Set<string>; keep?: boolean } = {}) {
-    const options = {
+  function optionsFor(next: Changes = {}): BuildOptions {
+    const own = next.windows ?? windows;
+    const due = next.deadlines ?? deadlines;
+    return {
       date,
       unavailablePilotIds: [...(next.pilots ?? outPilots)],
       unavailableAircraftIds: [...(next.aircraft ?? outAircraft)],
       medicalFlightIds: [...(next.medical ?? medical)],
       keepCurrent: next.keep ?? keepCurrent,
+      moveMinutes: next.move ?? moveMinutes,
+      windows: Object.entries(own).map(([flight_id, w]) => ({ flight_id, ...w })),
+      deadlines: Object.entries(due).map(([flight_id, d]) => ({ flight_id, ...d })),
+      vfrPistonsBySunset: next.sunset ?? bySunset,
     };
+  }
+
+  function rebuild(next: Changes = {}) {
+    const options = optionsFor(next);
     setError(null);
     setDone(null);
     setStale(true);
@@ -100,19 +146,15 @@ export function ScheduleBuilder({
       }
       // What's on screen is now in place: built again below before any more.
       setStale(true);
-      const { flights_changed: flights, aircraft_changed: tails } = state.applied;
+      const { flights_changed: flights, aircraft_changed: tails, times_changed: times } = state.applied;
       setDone(
         `Applied to ${flights} flight${flights === 1 ? "" : "s"}` +
           (tails ? `, ${tails} on another aircraft` : "") +
+          (times ? `, ${times} at a new time` : "") +
           ". Release still checks each one.",
       );
-      const again = await buildScheduleAction({
-        date,
-        unavailablePilotIds: [...outPilots],
-        unavailableAircraftIds: [...outAircraft],
-        medicalFlightIds: [...medical],
-        keepCurrent,
-      });
+      // Applied: the moved flights' new times are now their own.
+      const again = await buildScheduleAction(optionsFor());
       if (again.ok) {
         setResult(again.result);
         setTicked(new Set(changedFlightIds(again.result)));
@@ -123,6 +165,7 @@ export function ScheduleBuilder({
 
   const toApply = applyItems(result.flights, ticked);
   const hasMedical = result.flights.some((f) => f.kind === "medical" && f.outcome !== "fixed");
+  const moved = result.flights.filter((f) => f.moved_minutes !== 0).length;
 
   return (
     <div className="mt-6 space-y-6">
@@ -136,6 +179,7 @@ export function ScheduleBuilder({
         {hasMedical ? (
           <Stat label="medical flight covered" value={result.medical_covered ? "Yes" : "No"} warn={!result.medical_covered} />
         ) : null}
+        {moved > 0 ? <Stat label={moved === 1 ? "flight moved" : "flights moved"} value={String(moved)} /> : null}
         <Stat
           label={result.status === "optimal" ? "to solve" : "to solve (best found in the time)"}
           value={result.solve_ms < 1 ? "<1 ms" : `${result.solve_ms} ms`}
@@ -191,6 +235,49 @@ export function ScheduleBuilder({
                 );
               })}
             </div>
+          </section>
+          <section aria-label="Times" className="space-y-3">
+            <h2 className="eyebrow">Times</h2>
+            <label className="block text-sm text-foreground">
+              <span className="field-label">Flights may move</span>
+              <select
+                value={moveMinutes}
+                disabled={pending}
+                onChange={(e) => {
+                  const move = Number(e.target.value);
+                  setMoveMinutes(move);
+                  rebuild({ move });
+                }}
+                className="ff-input w-full px-3 py-2 text-sm"
+              >
+                {MOVE_CHOICES.map((c) => (
+                  <option key={c.minutes} value={c.minutes}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              <span className="mt-1 block text-xs text-muted-foreground">
+                A flight moves only when that covers more. Its own window, set in the table, wins.
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-sm text-foreground">
+              <input
+                type="checkbox"
+                checked={bySunset}
+                disabled={pending}
+                onChange={(e) => {
+                  setBySunset(e.target.checked);
+                  rebuild({ sunset: e.target.checked });
+                }}
+                className="mt-0.5"
+              />
+              <span>
+                VFR pistons by daylight only
+                <span className="block text-xs text-muted-foreground">
+                  Every takeoff and landing between sunrise and sunset.
+                </span>
+              </span>
+            </label>
           </section>
           <Toggles
             title="Pilots"
@@ -266,12 +353,24 @@ export function ScheduleBuilder({
             zone={zone}
             ticked={ticked}
             medical={medical}
+            windows={windows}
+            deadlines={deadlines}
+            editing={editing}
             disabled={pending}
             onTick={(id) => setTicked(toggled(ticked, id))}
             onMedical={(id) => {
               const next = toggled(medical, id);
               setMedical(next);
               rebuild({ medical: next });
+            }}
+            onEdit={(id) => setEditing(editing === id ? null : id)}
+            onTimes={(id, window, deadline) => {
+              const nextWindows = withEntry(windows, id, window);
+              const nextDeadlines = withEntry(deadlines, id, deadline);
+              setWindows(nextWindows);
+              setDeadlines(nextDeadlines);
+              setEditing(null);
+              rebuild({ windows: nextWindows, deadlines: nextDeadlines });
             }}
           />
           <div className="flex flex-wrap items-center gap-3 border-t border-border pt-4">
@@ -286,7 +385,8 @@ export function ScheduleBuilder({
               Build again
             </button>
             <p className="text-xs text-muted-foreground">
-              Applying puts each ticked flight&apos;s PIC and aircraft in place, all or none. Release still checks every flight.
+              Applying puts each ticked flight&apos;s PIC, aircraft and new time in place, all or none. A moved flight&apos;s
+              legs and bookings move with it. Release still checks every flight.
             </p>
           </div>
         </div>
@@ -361,12 +461,16 @@ function HowItWorks() {
         </li>
         <li>Each pilot and aircraft leaving from where they are, with 30 minutes between flights</li>
         <li>The company&apos;s longest duty day, and the flight time 14 CFR 135.265 leaves each pilot</li>
-        <li>Released and flown flights keep their crew and aircraft</li>
+        <li>Released and flown flights keep their crew, aircraft and times</li>
+        <li>
+          Each flight at its time, or, when you let it move, at a time in its window, in 5-minute steps: by day for a
+          pilot without night currency, and at its stop by any deadline you set
+        </li>
       </ul>
       <p className="mt-2">
         When there aren&apos;t enough pilots or aircraft, it covers{" "}
-        <span className="text-foreground">medical, then mail, passengers and freight</span>, keeps the current
-        assignments where it can, then evens out the pilots&apos; days.
+        <span className="text-foreground">medical, then mail, passengers and freight</span>, moves as few flights as
+        little as it can, keeps the current assignments where it can, then evens out the pilots&apos; days.
       </p>
       <p className="mt-2">
         It proposes; dispatch decides. Nothing changes until you apply it, and release still checks every flight.
@@ -524,7 +628,8 @@ function Bar({
   const route = flight.route.replace(/ → /g, "–");
   const title = [
     `${flight.flight_number} ${flight.route}`,
-    `${localClock(flight.departs_at, zone)} to ${localClock(flight.arrives_at, zone)} · ${KIND_LABEL[flight.kind]}`,
+    `${localClock(flight.proposed_departs_at, zone)} to ${localClock(flight.proposed_arrives_at, zone)} · ${KIND_LABEL[flight.kind]}`,
+    flight.moved_minutes !== 0 ? `Moved ${shiftLabel(flight.moved_minutes)}, from ${clockOf(flight.departs_at, zone)}` : null,
     uncovered ? flight.reason : `${flight.proposed_pic?.full_name ?? ""} on ${flight.proposed_aircraft?.tail_number ?? ""}`,
   ]
     .filter(Boolean)
@@ -542,6 +647,7 @@ function Bar({
         {flight.outcome === "changed" || flight.outcome === "assigned" ? (
           <span className="font-normal text-muted-foreground"> · {OUTCOME_LABEL[flight.outcome].toLowerCase()}</span>
         ) : null}
+        {flight.moved_minutes !== 0 ? <span className="font-normal text-status-blue"> · moved</span> : null}
       </span>
       <span className="block truncate">
         {flight.flight_number} {route}
@@ -555,17 +661,27 @@ function FlightTable({
   zone,
   ticked,
   medical,
+  windows,
+  deadlines,
+  editing,
   disabled,
   onTick,
   onMedical,
+  onEdit,
+  onTimes,
 }: {
   rows: BuildFlightRow[];
   zone: string;
   ticked: ReadonlySet<string>;
   medical: ReadonlySet<string>;
+  windows: Readonly<Record<string, WindowInput>>;
+  deadlines: Readonly<Record<string, DeadlineInput>>;
+  editing: string | null;
   disabled: boolean;
   onTick: (id: string) => void;
   onMedical: (id: string) => void;
+  onEdit: (id: string) => void;
+  onTimes: (id: string, window: WindowInput | null, deadline: DeadlineInput | null) => void;
 }) {
   return (
     <section aria-label="Flights" className="overflow-x-auto border border-border bg-card">
@@ -589,53 +705,100 @@ function FlightTable({
             const tail = r.proposed_aircraft?.tail_number ?? "—";
             const wasTail =
               r.current_aircraft && r.current_aircraft.id !== r.proposed_aircraft?.id ? r.current_aircraft.tail_number : null;
+            const own = windows[r.flight_id];
+            const due = deadlines[r.flight_id];
             return (
-              <tr key={r.flight_id} className="align-top">
-                <td className="px-3 py-2">
-                  {changes ? (
-                    <input
-                      type="checkbox"
-                      aria-label={`Apply ${r.flight_number}`}
-                      checked={ticked.has(r.flight_id)}
-                      disabled={disabled}
-                      onChange={() => onTick(r.flight_id)}
-                    />
-                  ) : null}
-                </td>
-                <td className="whitespace-nowrap px-3 py-2 text-foreground">{localClock(r.departs_at, zone)}</td>
-                <td className="px-3 py-2">
-                  <span className="font-semibold text-foreground">{r.flight_number}</span>
-                  <span className="block text-xs text-muted-foreground">{r.route}</span>
-                </td>
-                <td className="px-3 py-2">
-                  <span className="text-foreground">{KIND_LABEL[r.kind]}</span>
-                  {r.outcome !== "fixed" ? (
-                    <button
-                      type="button"
-                      aria-pressed={medical.has(r.flight_id)}
-                      disabled={disabled}
-                      onClick={() => onMedical(r.flight_id)}
-                      className="block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
-                    >
-                      {medical.has(r.flight_id) ? "Not medical" : "Mark medical"}
-                    </button>
-                  ) : null}
-                </td>
-                <td className="px-3 py-2">
-                  <span className="text-foreground">{pic}</span>
-                  {was ? <span className="block text-xs text-muted-foreground">was {was}</span> : null}
-                </td>
-                <td className="px-3 py-2">
-                  <span className="text-foreground">{tail}</span>
-                  {wasTail ? <span className="block text-xs text-muted-foreground">was {wasTail}</span> : null}
-                </td>
-                <td className="px-3 py-2">
-                  <span className={r.outcome === "uncovered" ? "font-semibold text-status-gold" : "text-foreground"}>
-                    {OUTCOME_LABEL[r.outcome]}
-                  </span>
-                  {r.reason ? <span className="block max-w-md text-xs text-muted-foreground">{r.reason}</span> : null}
-                </td>
-              </tr>
+              <Fragment key={r.flight_id}>
+                <tr className="align-top">
+                  <td className="px-3 py-2">
+                    {changes ? (
+                      <input
+                        type="checkbox"
+                        aria-label={`Apply ${r.flight_number}`}
+                        checked={ticked.has(r.flight_id)}
+                        disabled={disabled}
+                        onChange={() => onTick(r.flight_id)}
+                      />
+                    ) : null}
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2">
+                    <span className="text-foreground">{localClock(r.proposed_departs_at, zone)}</span>
+                    {r.moved_minutes !== 0 ? (
+                      <span className="block text-xs text-status-blue">
+                        {shiftLabel(r.moved_minutes)}, was {clockOf(r.departs_at, zone)}
+                      </span>
+                    ) : null}
+                    {own ? (
+                      <span className="block text-xs text-muted-foreground">
+                        may leave {own.earliest}–{own.latest}
+                      </span>
+                    ) : null}
+                    {due ? (
+                      <span className="block text-xs text-muted-foreground">
+                        at {due.stop} by {due.by}
+                      </span>
+                    ) : null}
+                    {r.outcome !== "fixed" ? (
+                      <button
+                        type="button"
+                        aria-expanded={editing === r.flight_id}
+                        disabled={disabled}
+                        onClick={() => onEdit(r.flight_id)}
+                        className="block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
+                      >
+                        {own || due ? "Change window" : "Set window"}
+                      </button>
+                    ) : null}
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className="font-semibold text-foreground">{r.flight_number}</span>
+                    <span className="block text-xs text-muted-foreground">{r.route}</span>
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className="text-foreground">{KIND_LABEL[r.kind]}</span>
+                    {r.outcome !== "fixed" ? (
+                      <button
+                        type="button"
+                        aria-pressed={medical.has(r.flight_id)}
+                        disabled={disabled}
+                        onClick={() => onMedical(r.flight_id)}
+                        className="block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground disabled:opacity-60"
+                      >
+                        {medical.has(r.flight_id) ? "Not medical" : "Mark medical"}
+                      </button>
+                    ) : null}
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className="text-foreground">{pic}</span>
+                    {was ? <span className="block text-xs text-muted-foreground">was {was}</span> : null}
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className="text-foreground">{tail}</span>
+                    {wasTail ? <span className="block text-xs text-muted-foreground">was {wasTail}</span> : null}
+                  </td>
+                  <td className="px-3 py-2">
+                    <span className={r.outcome === "uncovered" ? "font-semibold text-status-gold" : "text-foreground"}>
+                      {OUTCOME_LABEL[r.outcome]}
+                    </span>
+                    {r.reason ? <span className="block max-w-md text-xs text-muted-foreground">{r.reason}</span> : null}
+                  </td>
+                </tr>
+                {editing === r.flight_id ? (
+                  <tr>
+                    <td colSpan={7} className="bg-muted/60 px-3 py-3">
+                      <TimesEditor
+                        row={r}
+                        zone={zone}
+                        window={own ?? null}
+                        deadline={due ?? null}
+                        disabled={disabled}
+                        onUse={(window, deadline) => onTimes(r.flight_id, window, deadline)}
+                        onCancel={() => onEdit(r.flight_id)}
+                      />
+                    </td>
+                  </tr>
+                ) : null}
+              </Fragment>
             );
           })}
           {rows.length === 0 ? (
@@ -648,5 +811,113 @@ function FlightTable({
         </tbody>
       </table>
     </section>
+  );
+}
+
+/** A flight's own window (when it may leave) and a deadline at one of its
+ *  stops, on the company's clock; the day is built again with them. */
+function TimesEditor({
+  row,
+  zone,
+  window,
+  deadline,
+  disabled,
+  onUse,
+  onCancel,
+}: {
+  row: BuildFlightRow;
+  zone: string;
+  window: WindowInput | null;
+  deadline: DeadlineInput | null;
+  disabled: boolean;
+  onUse: (window: WindowInput | null, deadline: DeadlineInput | null) => void;
+  onCancel: () => void;
+}) {
+  const [start] = useState(() => window ?? defaultWindow(row, zone));
+  const [earliest, setEarliest] = useState(start.earliest);
+  const [latest, setLatest] = useState(start.latest);
+  const [stop, setStop] = useState(deadline?.stop ?? "");
+  const [by, setBy] = useState(deadline?.by ?? "");
+  const [problem, setProblem] = useState<string | null>(null);
+  const name = row.flight_number;
+  return (
+    <form
+      aria-label={`Window for ${name}`}
+      method="post"
+      onSubmit={(e) => {
+        e.preventDefault();
+        const w = { earliest, latest };
+        const d = { stop, by };
+        const why = timesProblem(w, d);
+        setProblem(why);
+        if (!why) onUse(w.earliest ? w : null, d.stop ? d : null);
+      }}
+      className="flex flex-wrap items-end gap-x-6 gap-y-3 text-sm"
+    >
+      <fieldset className="flex items-center gap-2">
+        <legend className="field-label">May leave between</legend>
+        <input
+          type="time"
+          step={300}
+          value={earliest}
+          onChange={(e) => setEarliest(e.target.value)}
+          aria-label={`${name} earliest departure`}
+          className="ff-input px-3 py-1.5 text-sm"
+        />
+        <span className="text-muted-foreground">and</span>
+        <input
+          type="time"
+          step={300}
+          value={latest}
+          onChange={(e) => setLatest(e.target.value)}
+          aria-label={`${name} latest departure`}
+          className="ff-input px-3 py-1.5 text-sm"
+        />
+      </fieldset>
+      <fieldset className="flex items-center gap-2">
+        <legend className="field-label">Must land at</legend>
+        <select
+          value={stop}
+          onChange={(e) => setStop(e.target.value)}
+          aria-label={`${name} deadline stop`}
+          className="ff-input px-3 py-1.5 text-sm"
+        >
+          <option value="">No deadline</option>
+          {stopsOf(row.route).map((ident) => (
+            <option key={ident} value={ident}>
+              {ident}
+            </option>
+          ))}
+        </select>
+        <span className="text-muted-foreground">by</span>
+        <input
+          type="time"
+          step={300}
+          value={by}
+          onChange={(e) => setBy(e.target.value)}
+          aria-label={`${name} deadline`}
+          className="ff-input px-3 py-1.5 text-sm"
+        />
+      </fieldset>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="submit" className={buttonSolid} disabled={disabled}>
+          Build with these
+        </button>
+        <button type="button" className={buttonOutline} disabled={disabled} onClick={() => onUse(null, null)}>
+          Clear
+        </button>
+        <button type="button" className={linkCaps} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+      {problem ? (
+        <p role="alert" className="basis-full text-xs text-status-red">
+          {problem}
+        </p>
+      ) : null}
+      <p className="basis-full text-xs text-muted-foreground">
+        {`Times on the company's clock (${zoneAbbreviation(zone, new Date(row.departs_at))}). Empty times: no window of its own.`}
+      </p>
+    </form>
   );
 }
