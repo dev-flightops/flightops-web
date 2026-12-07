@@ -2,7 +2,22 @@ import { describe, expect, it } from "vitest";
 
 import type { BuildFlightRow, BuildScheduleResponse } from "@/lib/api/schedule-builder";
 
-import { applyItems, changedFlightIds, hours, hourSpan, lanes, minuteOf, place, sameSet, scenarios } from "./builder";
+import {
+  applyItems,
+  changedFlightIds,
+  defaultWindow,
+  duration,
+  hours,
+  hourSpan,
+  lanes,
+  minuteOf,
+  place,
+  sameSet,
+  scenarios,
+  shiftLabel,
+  stopsOf,
+  timesProblem,
+} from "./builder";
 
 const ZONE = "America/Anchorage";
 const DAY = "2026-12-01";
@@ -14,6 +29,11 @@ function row(id: string, departs: string, arrives: string, over: Partial<BuildFl
     route: "PABE → PAKN",
     departs_at: departs,
     arrives_at: arrives,
+    proposed_departs_at: departs,
+    proposed_arrives_at: arrives,
+    moved_minutes: 0,
+    earliest_at: null,
+    latest_at: null,
     block_minutes: 60,
     kind: "passengers",
     current_pic: null,
@@ -78,6 +98,65 @@ describe("what applying sends", () => {
 
   it("says hours to a tenth", () => {
     expect(hours(135)).toBe("2.3 h");
+  });
+});
+
+describe("the builder's times", () => {
+  const moved = row("moved", "2026-12-01T19:00:00Z", "2026-12-01T20:00:00Z", {
+    proposed_departs_at: "2026-12-01T20:00:00Z",
+    proposed_arrives_at: "2026-12-01T21:00:00Z",
+    moved_minutes: 60,
+  });
+
+  it("puts a moved flight on the timeline at its new time", () => {
+    // 11:00 to 12:00 on a 06:00 to 20:00 line.
+    expect(place(moved, ZONE, DAY, [6, 20])).toEqual({ left: ((5 * 60) / 840) * 100, width: (60 / 840) * 100 });
+    const late = { ...moved, proposed_departs_at: "2026-12-02T05:30:00Z", proposed_arrives_at: "2026-12-02T06:30:00Z" };
+    expect(hourSpan([late], ZONE, DAY)).toEqual([6, 22]);
+  });
+
+  it("sends a moved flight's new departure, and none for one that keeps its time", () => {
+    const kept = row("same", "2026-12-01T17:00:00Z", "2026-12-01T18:00:00Z");
+    expect(applyItems([moved, kept], new Set(["moved", "same"]))).toEqual([
+      { flight_id: "moved", pic_user_id: "u-ann", aircraft_id: "ac-1", departs_at: "2026-12-01T20:00:00Z" },
+      { flight_id: "same", pic_user_id: "u-ann", aircraft_id: "ac-1" },
+    ]);
+  });
+
+  it("says how far a flight moves", () => {
+    expect(shiftLabel(110)).toBe("1 h 50 min later");
+    expect(shiftLabel(-40)).toBe("40 min earlier");
+    expect(shiftLabel(120)).toBe("2 h later");
+    expect(duration(0)).toBe("0 min");
+  });
+
+  it("offers the stops a flight lands at for a deadline, once each", () => {
+    expect(stopsOf("PABE → PAHP → PAVA → PABE")).toEqual(["PAHP", "PAVA", "PABE"]);
+    expect(stopsOf("PABE → PAKI → PABE → PAKI")).toEqual(["PAKI", "PABE"]);
+  });
+
+  it("opens a flight's window an hour either side of its time, within its day", () => {
+    // 08:30 AKST.
+    expect(defaultWindow(row("a", "2026-12-01T17:30:00Z", "2026-12-01T18:30:00Z"), ZONE)).toEqual({
+      earliest: "07:30",
+      latest: "09:30",
+    });
+    // 00:20 AKST: the window doesn't reach back into the day before.
+    expect(defaultWindow(row("b", "2026-12-01T09:20:00Z", "2026-12-01T10:20:00Z"), ZONE)).toEqual({
+      earliest: "00:00",
+      latest: "01:20",
+    });
+  });
+
+  it("checks the window and the deadline before they're used", () => {
+    const none = { stop: "", by: "" };
+    expect(timesProblem({ earliest: "07:00", latest: "09:00" }, none)).toBeNull();
+    expect(timesProblem({ earliest: "", latest: "" }, { stop: "PAKN", by: "09:00" })).toBeNull();
+    expect(timesProblem({ earliest: "07:00", latest: "" }, none)).toBe("Give both times it may leave between, or neither.");
+    expect(timesProblem({ earliest: "09:00", latest: "07:00" }, none)).toBe("The latest it may leave is before the earliest.");
+    expect(timesProblem({ earliest: "", latest: "" }, { stop: "PAKN", by: "" })).toBe(
+      "A deadline needs both the stop and the time.",
+    );
   });
 });
 

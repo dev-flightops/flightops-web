@@ -25,6 +25,10 @@ const OPTIONS = {
   unavailableAircraftIds: [],
   medicalFlightIds: ["f-1"],
   keepCurrent: false,
+  moveMinutes: 60,
+  windows: [{ flight_id: "f-2", earliest: "08:00", latest: "10:00" }],
+  deadlines: [{ flight_id: "f-2", stop: "PAHP", by: "11:00" }],
+  vfrPistonsBySunset: true,
 };
 
 function refused(detail: unknown, status = 409) {
@@ -34,7 +38,7 @@ function refused(detail: unknown, status = 409) {
 beforeEach(() => vi.clearAllMocks());
 
 describe("buildScheduleAction", () => {
-  it("asks for the day with the pilots out and the flights marked medical", async () => {
+  it("asks for the day with the pilots out, the flights marked medical and the times free to move", async () => {
     buildSchedule.mockResolvedValue({ covered: 1 });
     expect(await buildScheduleAction(OPTIONS)).toEqual({ ok: true, result: { covered: 1 } });
     expect(buildSchedule).toHaveBeenCalledWith({
@@ -43,6 +47,10 @@ describe("buildScheduleAction", () => {
       unavailable_aircraft_ids: [],
       medical_flight_ids: ["f-1"],
       keep_current: false,
+      move_minutes: 60,
+      windows: [{ flight_id: "f-2", earliest: "08:00", latest: "10:00" }],
+      deadlines: [{ flight_id: "f-2", stop: "PAHP", by: "11:00" }],
+      vfr_pistons_by_sunset: true,
     });
   });
 
@@ -68,6 +76,9 @@ describe("applyScheduleAction", () => {
     [{ error: "pilot_busy", full_name: "Bo Pilot", flight_number: "PGR800" }, "Bo Pilot is on PGR800 at that time now. Build again."],
     [{ error: "flight_not_schedulable", flight_number: "PGR701", status: "released" }, "PGR701 is released now, so it keeps its crew. Build again."],
     [{ error: "aircraft_type_mismatch", flight_number: "PGR701", tail_number: "N208CC" }, "N208CC isn't the type PGR701 is planned on."],
+    [{ error: "departure_in_the_past", flight_number: "PGR702" }, "PGR702's new time has passed. Build again."],
+    [{ error: "departure_on_another_day", flight_number: "PGR702" }, "PGR702 can only move on its own day."],
+    [{ error: "flight_number_conflict", flight_number: "PGR702" }, "Another PGR702 already leaves at that time."],
   ])("says why it was refused: %o", async (detail, message) => {
     applySchedule.mockRejectedValue(refused(detail));
     expect(await applyScheduleAction(items)).toEqual({ ok: false, error: message });

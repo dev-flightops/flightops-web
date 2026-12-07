@@ -8,7 +8,7 @@ const { buildScheduleAction, applyScheduleAction } = vi.hoisted(() => ({
 
 vi.mock("./actions", () => ({ buildScheduleAction, applyScheduleAction }));
 
-import type { BuildScheduleResponse } from "@/lib/api/schedule-builder";
+import type { BuildFlightRow, BuildScheduleResponse } from "@/lib/api/schedule-builder";
 
 import { ScheduleBuilder } from "./builder";
 
@@ -16,6 +16,20 @@ const ANN = { id: "u-ann", full_name: "Ann Pilot", email: "ann@t.local" };
 const BO = { id: "u-bo", full_name: "Bo Pilot", email: "bo@t.local" };
 const N1 = { id: "ac-1", tail_number: "N100PA", airframe_type: "c207" };
 const N2 = { id: "ac-2", tail_number: "N200PA", airframe_type: "c207" };
+
+/** A flight at its scheduled time: the plan doesn't move it. */
+function asScheduled(
+  f: Omit<BuildFlightRow, "proposed_departs_at" | "proposed_arrives_at" | "moved_minutes" | "earliest_at" | "latest_at">,
+): BuildFlightRow {
+  return {
+    ...f,
+    proposed_departs_at: f.departs_at,
+    proposed_arrives_at: f.arrives_at,
+    moved_minutes: 0,
+    earliest_at: null,
+    latest_at: null,
+  };
+}
 
 function day(over: Partial<BuildScheduleResponse> = {}): BuildScheduleResponse {
   return {
@@ -28,7 +42,7 @@ function day(over: Partial<BuildScheduleResponse> = {}): BuildScheduleResponse {
     priority_covered: 1,
     medical_covered: true,
     flights: [
-      {
+      asScheduled({
         flight_id: "f-mail",
         flight_number: "PGR701",
         route: "PABE → PAKN → PABE",
@@ -42,8 +56,8 @@ function day(over: Partial<BuildScheduleResponse> = {}): BuildScheduleResponse {
         proposed_aircraft: N1,
         outcome: "changed",
         reason: null,
-      },
-      {
+      }),
+      asScheduled({
         flight_id: "f-pax",
         flight_number: "PGR702",
         route: "PABE → PFKW",
@@ -57,8 +71,8 @@ function day(over: Partial<BuildScheduleResponse> = {}): BuildScheduleResponse {
         proposed_aircraft: N2,
         outcome: "assigned",
         reason: null,
-      },
-      {
+      }),
+      asScheduled({
         flight_id: "f-freight",
         flight_number: "PGR703",
         route: "PABE → PAKI",
@@ -72,7 +86,7 @@ function day(over: Partial<BuildScheduleResponse> = {}): BuildScheduleResponse {
         proposed_aircraft: null,
         outcome: "uncovered",
         reason: "The pilots and aircraft who could take it are on higher-priority flights.",
-      },
+      }),
     ],
     pilots: [
       { pilot: ANN, available: true, start_at: "PABE", minutes: 120, flights: 1, minutes_left: 480, note: null },
@@ -122,6 +136,10 @@ describe("ScheduleBuilder", () => {
       unavailableAircraftIds: [],
       medicalFlightIds: [],
       keepCurrent: true,
+      moveMinutes: 0,
+      windows: [],
+      deadlines: [],
+      vfrPistonsBySunset: false,
     });
     expect(within(pilots).getByRole("button", { name: /Ann Pilot/ }).getAttribute("aria-pressed")).toBe("true");
   });
@@ -210,6 +228,83 @@ describe("ScheduleBuilder", () => {
     expect(within(flying).getByText("1.0 h / 8.0 h")).toBeTruthy();
     expect(screen.getByText("Could not be covered")).toBeTruthy();
     expect(screen.getByRole("region", { name: "How this works" }).textContent).toContain("Google OR-Tools");
+  });
+
+  it("lets every flight move, shows the one the plan moves and applies its new time", async () => {
+    const moved = day();
+    moved.flights[1] = {
+      ...moved.flights[1],
+      proposed_departs_at: "2026-12-01T19:50:00Z",
+      proposed_arrives_at: "2026-12-01T20:50:00Z",
+      moved_minutes: 110,
+      earliest_at: "2026-12-01T16:00:00Z",
+      latest_at: "2026-12-01T20:00:00Z",
+    };
+    buildScheduleAction.mockResolvedValue({ ok: true, result: moved });
+    renderBuilder();
+    fireEvent.change(screen.getByRole("combobox", { name: /Flights may move/ }), { target: { value: "120" } });
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(1));
+    expect(buildScheduleAction.mock.calls[0][0]).toMatchObject({ moveMinutes: 120, windows: [], deadlines: [] });
+    const table = screen.getByRole("region", { name: "Flights" });
+    // 09:00 AKST, moved to 10:50.
+    expect(await within(table).findByText("1 h 50 min later, was 09:00")).toBeTruthy();
+    expect(within(table).getByText("10:50 AKST")).toBeTruthy();
+    expect(screen.getByText("flight moved")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Apply 2 flights" }));
+    await waitFor(() => expect(applyScheduleAction).toHaveBeenCalledTimes(1));
+    expect(applyScheduleAction.mock.calls[0][0]).toContainEqual({
+      flight_id: "f-pax",
+      pic_user_id: "u-bo",
+      aircraft_id: "ac-2",
+      departs_at: "2026-12-01T19:50:00Z",
+    });
+  });
+
+  it("holds VFR pistons to daylight when asked", async () => {
+    renderBuilder();
+    fireEvent.click(screen.getByRole("checkbox", { name: /VFR pistons by daylight only/ }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(1));
+    expect(buildScheduleAction.mock.calls[0][0]).toMatchObject({ vfrPistonsBySunset: true });
+  });
+
+  it("sets a flight's own window and a deadline at one of its stops, and clears them", async () => {
+    renderBuilder();
+    const table = screen.getByRole("region", { name: "Flights" });
+    fireEvent.click(within(table).getAllByRole("button", { name: "Set window" })[0]);
+    const form = screen.getByRole("form", { name: "Window for PGR701" });
+    // An hour either side of its 08:00 to start with.
+    expect((within(form).getByLabelText("PGR701 earliest departure") as HTMLInputElement).value).toBe("07:00");
+    expect((within(form).getByLabelText("PGR701 latest departure") as HTMLInputElement).value).toBe("09:00");
+    expect(within(form).getAllByRole("option").map((o) => o.textContent)).toEqual(["No deadline", "PAKN", "PABE"]);
+    fireEvent.change(within(form).getByLabelText("PGR701 earliest departure"), { target: { value: "06:30" } });
+    fireEvent.change(within(form).getByLabelText("PGR701 deadline stop"), { target: { value: "PAKN" } });
+    fireEvent.change(within(form).getByLabelText("PGR701 deadline"), { target: { value: "09:15" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Build with these" }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(1));
+    expect(buildScheduleAction.mock.calls[0][0]).toMatchObject({
+      windows: [{ flight_id: "f-mail", earliest: "06:30", latest: "09:00" }],
+      deadlines: [{ flight_id: "f-mail", stop: "PAKN", by: "09:15" }],
+    });
+    expect(await within(table).findByText("may leave 06:30–09:00")).toBeTruthy();
+    expect(within(table).getByText("at PAKN by 09:15")).toBeTruthy();
+
+    fireEvent.click(within(table).getByRole("button", { name: "Change window" }));
+    const again = screen.getByRole("form", { name: "Window for PGR701" });
+    expect((within(again).getByLabelText("PGR701 earliest departure") as HTMLInputElement).value).toBe("06:30");
+    fireEvent.click(within(again).getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(buildScheduleAction).toHaveBeenCalledTimes(2));
+    expect(buildScheduleAction.mock.calls[1][0]).toMatchObject({ windows: [], deadlines: [] });
+  });
+
+  it("won't use a window that ends before it starts", () => {
+    renderBuilder();
+    const table = screen.getByRole("region", { name: "Flights" });
+    fireEvent.click(within(table).getAllByRole("button", { name: "Set window" })[0]);
+    const form = screen.getByRole("form", { name: "Window for PGR701" });
+    fireEvent.change(within(form).getByLabelText("PGR701 latest departure"), { target: { value: "06:00" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Build with these" }));
+    expect(within(form).getByRole("alert").textContent).toBe("The latest it may leave is before the earliest.");
+    expect(buildScheduleAction).not.toHaveBeenCalled();
   });
 
   it("has nothing to apply when the proposal changes nothing", () => {
